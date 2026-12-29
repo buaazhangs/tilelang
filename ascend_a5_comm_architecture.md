@@ -8,28 +8,40 @@
 
 ```text
   ▲  ─────────────────────────── 用户态 / Device 态 ───────────────────────────────
-  │  L3 算子与集合库   │  cann/hccl (HCCL + MC² Server)   │  cann/shmem (ACLSHMEM)
-  │  (算法级·泛化优先) │  libhccl.so / libhccl_fwk.so     │  libshmem.so
-  │                    │  标准集合算法 · 拓扑选路 · MC²    │  PGAS 对称堆 · 单边 RMA/Atomic
-  │  ──────────────────┼──────────────────────────────────┴────────────────────────
-  │  L2 数据面         │  cann/asc-comm (Header-Only AscendC 模板头文件，编译期展开)
-  │  (Device 热路径)   │  • UBMEM: AIV MTE 裸访存 / TeamBarrier
-  │                    │  • URMA : L0 urma_jetty │ L1 AscendC::Hcomm │ L1-CCU ccu::*
-  │                    │  • 代理 : L2 AscendC::Hccl<AICPU|CCU> (MC² Client)
+  │  L3 算子与集合库   │  cann/hccl (HCCL + MC² Server: libhccl.so / libhccl_fwk.so)
+  │  (算法级·泛化优先) │     ├── 集合算法 (Ring/Mesh/SoleMesh/HD/NHR) + MC² Server(AI CPU/CCU)
+  │                    │     ├── 运行时控制面 ──────────→ 调 L1 libhcomm.so / libhccl_fwk.so
+  │                    │     └── 编译期 AIV/CCU 内核 ───→ 展开 L2 cann/asc-comm 头文件
+  │                    │  cann/shmem (ACLSHMEM / OpenSHMEM: libshmem.so)
+  │                    │     ├── PGAS 全局对称堆 · 单边 Put/Get/Atomic/Barrier
+  │                    │     ├── 运行时建链/SymWin ─────→ 调 L1 libhcomm.so / libhccl_fwk.so
+  │                    │     └── 编译期搬运原语 ────────→ 展开 L2 UBMEM(MTE) / URMA(UDMA)
   │  ──────────────────┼───────────────────────────────────────────────────────────
-  │  L1 控制面         │  cann/hcomm (通信基础底座: libhcomm.so / libhccl_fwk.so)
-  │  (Host 冷路径)     │  通信域 · HcclRankGraph 拓扑 · Channel/Jetty 建链 ·
-  │                    │  内存/对称窗注册 · MakeMultiChannelHandle (SharedJetty) · EngineCtx
-  │  ──────────────────┼────────────────────────────┬──────────────────────────────
-  │  L0 用户态库       │  UMDK: liburma.so          │  libobmm.so + libruntime / HAL
-  │  (薄封装·内核旁路) │  (URMA 队列/Seg/Token)     │  (UBMEM 导出导入 · NPU/CCU/HBM)
-  │  ══════════════════╧═════ 系统调用 / ioctl / mmap ═════════════════════════════
+  │  L2 数据面         │  cann/asc-comm (Header-Only AscendC 模板头文件，编译期展开，无独立 .so)
+  │  (Device 热路径)   │     ├── UBMEM 内存语义 ────────→ AIV MTE (DataCopy/Load-Store) + TeamBarrier
+  │                    │     ├── URMA L0 队列直写 ──────→ urma_jetty 手拼 64B SQE + 敲 Doorbell
+  │                    │     ├── URMA L1 统一 P2P ──────→ AscendC::Hcomm<UBC_CTP> (WriteNbi/Drain)
+  │                    │     ├── URMA L1-CCU 独立核 ────→ AscendC::ccu::* (Write/LocalReduce/CKE)
+  │                    │     └── L2 MC² Client 代理 ────→ AscendC::Hccl<AICPU|CCU> → 呼叫 L3 MC² Server
+  │                    │         (注: 全部消费 L1 下发的 ChannelHandle / 映射 VA 表 / EngineCtx)
+  │  ──────────────────┼───────────────────────────────────────────────────────────
+  │  L1 控制面库       │  cann/hcomm (libhcomm.so / libhccl_fwk.so, Host 冷路径)
+  │  (通信域/拓扑/建链)│  管理通信域(HcclComm) · HcclRankGraph · SharedJetty · EngineCtx
+  │                    │     ├── URMA 建链 / Jetty ─────→ 调 liburma.so (UMDK)
+  │                    │     ├── UBMEM 内存映射 ────────→ 调 libobmm.so + libruntime.so
+  │                    │     └── NPU / CCU / HBM / TS ──→ 调 libruntime.so / libascend_hal.so (HAL)
+  │  ──────────────────┼──────────────────────────────┬────────────────────────────
+  │  L0 用户态库       │  UMDK: liburma.so            │  libobmm.so + libruntime / HAL
+  │  (薄封装·内核旁路) │  • 控制面: ioctl 调内核驱动  │  • OBMM: 跨卡内存 Export / Import
+  │                    │  • 数据面: mmap 旁路直写队列 │  • HAL/Runtime: 映射 VA、管 CCU/HBM/TS
+  │  ══════════════════╧══════ 系统调用 / ioctl / mmap ════════════════════════════
   │  ─────────────────────────── 内核态 (Kernel Space) ────────────────────────────
-  │  L0 内核驱动       │  uburma / UDMA 驱动        │  UMMU / OBMM 驱动 · Ascend HDK
-  │  (特权硬件驱动)    │  (分配 Jetty / 建 TP 通道) │  (写 UMMU 页表 · 管 NPU/TS/CCU)
-  │  ═════════════════════════ 硬件寄存器 / MMIO / 页表 ═══════════════════════════
-  │  物理硬件与 UB 栈  │  统一事务层 (Read/Write/Atomic) → 传输层(UB_CTP/RTP, UBMEM旁路)
-自下而上逐层封装        │  → 网络层 → 链路层 → 物理层 (灵衢 UnifiedBus: Clos / FullMesh)
+  │  L0 内核驱动       │  uburma / UDMA 内核驱动      │  UMMU / OBMM 内核驱动 · Ascend HDK
+  │  (特权硬件驱动)    │  分配物理 Jetty(JFS/JFR/JFC) │  写硬件 UMMU 地址翻译表 · 管 NPU/TS/CCU
+  │                    │  建立 UB_CTP / UB_RTP 连接   │  权限校验与安全回收 (Unmap/Tear-down)
+  │  ══════════════════════════ 硬件寄存器 / MMIO / 页表 ══════════════════════════
+  │  物理硬件与 UB 栈  │  统一事务层 (Read/Write/Atomic) → 传输层 (UB_CTP/RTP, UBMEM 旁路)
+自下而上逐层封装        │  → 网络层 (EID/路由) → 链路层 (流控/校验) → 物理层 (灵衢 Clos/FullMesh)
 ```
 
 ---
